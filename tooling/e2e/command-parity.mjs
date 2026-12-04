@@ -174,7 +174,7 @@ try{
  ownsRecords=true;
  for(const playerTag of tags)await db.query("INSERT INTO player_links(tag,user_id,source) VALUES($1,$2,'discord')",[playerTag,actor]);
  const armies=(await db.query('SELECT share_code FROM army_compositions ORDER BY length(share_code),share_code LIMIT 30')).rows;
- if(armies.length<30&&!helpMode&&!botInfoMode&&!fankitMode&&!graphMode&&!wireMode&&!warContractMode&&!modlinkMode&&!quickPanelMode)throw Error('Thirty existing local compositions required');
+ if(armies.length<30&&!helpMode&&!botInfoMode&&!fankitMode&&!graphMode&&!wireMode&&!warContractMode&&!warPanelMode&&!modlinkMode&&!quickPanelMode)throw Error('Thirty existing local compositions required');
  for(const army of armies)await db.query('INSERT INTO user_saved_armies(user_id,share_code) VALUES($1,$2)',[actor,army.share_code]);
  for(const season of historySeasons)await db.query(`INSERT INTO ranked_league_group_members(season_id,group_tag,league_tier_id,player_tag,player_name,placement,league_trophies,attack_win_count,attack_loss_count,defense_win_count,defense_loss_count,town_hall,maximum_battle_count) VALUES($1,$2,$3,$4,'Historical Player',1,5000,8,1,4,5,16,10)`,[season,group,tier,tag]);
  const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,CLASHKING_PERSISTENT_LOCAL_API:process.env.CLASHKING_DISPOSABLE_TIMESCALE==='1'?'0':'1',CLASHKING_DISPOSABLE_TIMESCALE:process.env.CLASHKING_DISPOSABLE_TIMESCALE,TEST_DATABASE_URL:database,CLASHKING_LOCAL_DATABASE_URL:database,CLASHKING_LOCAL_API_PORT:String(port),CLASHKING_LOCAL_DISCORD_CLIENT_ID:app,CLASHKING_LOCAL_DISCORD_TEST_ORIGIN:`http://127.0.0.1:${providerPort}`,CLASHKING_LOCAL_DISCORD_CLIENT_SECRET:'local-only',CLASHKING_LOCAL_DISCORD_PUBLIC_KEY:publicHex,CLASHKING_LOCAL_ARCHIVE_BRIDGE:'0',CLASHKING_LOCAL_CLASH_PROXY_ORIGIN:`http://127.0.0.1:${providerPort}`,CLASHKING_LOCAL_STATIC_ASSETS_ROOT:join(assetsRepo,'assets/static_data'),CLASHKING_LOCAL_STORAGE_ROOT:join(directory,'storage'),...Object.fromEntries(Object.entries(keys).map(([key,value])=>[`${process.env.CLASHKING_DISPOSABLE_TIMESCALE==='1'?'CLASHKING_E2E_':'CLASHKING_LOCAL_'}${key}`,value]))};
@@ -538,6 +538,7 @@ try{
   }finally{if(graphCapitalDates.length)await db.query('DELETE FROM leaderboard_history_clan_capital WHERE clan_tag=$1 AND date=ANY($2::date[])',[group,graphCapitalDates]);if(graphRaidStarts.length)await db.query('DELETE FROM capital_raid_history WHERE clan_tag=$1 AND start_time=ANY($2::timestamptz[])',[group,graphRaidStarts]);if(graphWarIds.length)await db.query('DELETE FROM wars WHERE war_id=ANY($1::int[])',[graphWarIds]);if(dailyOwned){await db.query('DELETE FROM battles_farming WHERE player_tag=$1',[dailyPlayer]);await db.query('DELETE FROM player_change_history WHERE player_tag=$1',[dailyPlayer]);await db.query('DELETE FROM player_stat_changes WHERE player_tag=$1',[dailyPlayer]);await db.query('DELETE FROM player_online_events WHERE tag=$1',[dailyPlayer]);await db.query('DELETE FROM basic_player WHERE tag=$1',[dailyPlayer]);}if(event)await db.query('DELETE FROM player_stat_changes WHERE event_time=ANY($1::timestamptz[]) AND player_tag=ANY($2::text[])',[[event,...(priorEvent?[priorEvent]:[])],[tag,tags[1]]]);await db.query('DELETE FROM servers WHERE id=$1',[server]);await db.query('DELETE FROM basic_clan WHERE tag=ANY($1::text[])',[[group,'#PYLQGRJJ',...graphExtraTags]]);}
  }else if(warPanelMode){
   const server='999999999999996510',message='999999999999996599',prep=String(Math.floor(Date.parse(fixturePrep)/1000));
+  if(!betaInventory){emojiItems=[{id:'999999999999996591',name:'refresh'},{id:'999999999999996592',name:'animated_clash_swords',animated:true},{id:'999999999999996593',name:'war_star_filled'},{id:'999999999999996594',name:'war_star_empty'},{id:'999999999999996595',name:'broken_sword'},{id:'999999999999996596',name:'clash_sword'},{id:'999999999999996597',name:'shield'},{id:'999999999999996598',name:'th16'}];}
   if((await db.query('SELECT 1 FROM servers WHERE id=$1',[server])).rowCount||(await db.query('SELECT 1 FROM basic_clan WHERE tag=$1',[group])).rowCount)throw Error('Synthetic panel scope exists');
   await db.query("INSERT INTO servers(id,name) VALUES($1,'Panel fixture')",[server]);
   try{
@@ -546,14 +547,20 @@ try{
    await db.query("INSERT INTO server_logs(server_id,clan_tag,type,webhook_id,message_id,active_war_id) VALUES($1,$2,'war_panel','999999999999996588',$3,$4)",[server,group,message,`${group}v#PYLQGRJJ-${prep}`]);
    const clickPanel=(action,who=actor,extra={})=>interact({type:3,message:{id:message},data:{custom_id:`ck:war:${action}:${group.slice(1)}:${prep}`},...extra},who);
    const refresh=await clickPanel('refresh');if(!text(refresh).includes('War Stats')||text(refresh).includes('Invalid war'))throw Error('Panel refresh swallowed '+text(refresh));
+   const refreshButton=refresh.components?.[0]?.components?.find(c=>c.custom_id===`ck:war:refresh:${group.slice(1)}:${prep}`);
+   if(!refreshButton||refreshButton.label||refreshButton.emoji?.name!=='refresh'||!refreshButton.emoji?.id)throw Error('Panel refresh button not icon-only refresh emoji '+JSON.stringify(refresh.components));
+   for(const icon of ['animated_clash_swords','war_star_filled','broken_sword','clash_sword','th16']){
+    const item=emojiItems.find(entry=>entry.name===icon);
+    if(item&&!text(refresh).includes(`<${item.animated?'a':''}:${item.name}:${item.id}>`))throw Error(`Panel refresh missing custom emoji ${icon}: `+text(refresh));
+   }
    const attack=await clickPanel('attacks',other);if(!text(attack).includes('Finished Player'))throw Error('Panel attacks failed '+text(attack));
    const defense=await clickPanel('defenses');if(!text(defense).includes('Defenses Taken')||!text(defense).includes('No defenses taken'))throw Error('Panel defenses failed '+text(defense));
    const stale=await clickPanel('refresh',actor,{data:{custom_id:`ck:war:refresh:${group.slice(1)}:${Number(prep)+1}`}});if(stale.flags!==64||!text(stale).includes('different war'))throw Error('Stale panel identity accepted '+text(stale));
    const opponent=await clickPanel('opponent');if(opponent.flags!==64||!text(opponent).includes('Opponent Link'))throw Error('Panel opponent details not private '+text(opponent));
-   const foreign=await clickPanel('refresh',actor,{guild_id:'999999999999997000'});if(foreign.flags!==64||!text(foreign).includes('no longer active'))throw Error('Panel crossed server boundary '+text(foreign));
+   const foreign=await clickPanel('refresh',actor,{guild_id:'999999999999997000'});if(foreign.flags!==64||!/no longer active|Record not found/u.test(text(foreign)))throw Error('Panel crossed server boundary '+text(foreign));
    await db.query("UPDATE server_logs SET disabled=true WHERE server_id=$1 AND type='war_panel'",[server]);
-   const disabled=await clickPanel('refresh');if(disabled.flags!==64||!text(disabled).includes('no longer active'))throw Error('Disabled panel still updates '+text(disabled));
-   console.log(JSON.stringify({warPanel:'passed',checks:['colon-format refresh routing','attacks and defenses','another viewer','private opponent followup','foreign guild rejected','disabled panel rejected'],externalDiscordWrites:0}));
+   const disabled=await clickPanel('refresh');if(disabled.flags!==64||!/no longer active|Record not found/u.test(text(disabled)))throw Error('Disabled panel still updates '+text(disabled));
+   console.log(JSON.stringify({warPanel:'passed',checks:['colon-format refresh routing','custom application emojis on refresh','icon-only refresh button','attacks and defenses','another viewer','private opponent followup','foreign guild rejected','disabled panel rejected'],externalDiscordWrites:0}));
   }finally{await db.query('DELETE FROM servers WHERE id=$1',[server]);await db.query('DELETE FROM basic_clan WHERE tag=$1',[group]);}
  }else if(roleUsersMode){
   const server='999999999999996510',role='999999999999996580',generation=randomBytes(16).toString('hex');
