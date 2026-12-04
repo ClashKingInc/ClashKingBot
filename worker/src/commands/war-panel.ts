@@ -1,6 +1,6 @@
 import { editOriginalInteractionResponse, createInteractionFollowup } from "../discord/message-actions";
 import { applicationEmojis } from "../discord/emojis";
-import { warAttackAllowance } from "./war-data";
+import { isCwlWar, warAttackAllowance } from "./war-data";
 import { CommandInputError } from "./command-utils";
 import { interactionErrorReply, sendInteractionError } from "./errors";
 import { InteractionResponseType, MessageFlags, type DiscordInteractionResponse } from "../discord/types";
@@ -52,6 +52,14 @@ export async function warPanelComponentHandler(context: CommandContext, segments
   const [color, emoji]=await Promise.all([serverEmbedColor(context),applicationEmojis(context.services.discordRest)]);
   if (action === "refresh") {
     const state = war.state === "preparation" ? "In Prep" : war.state === "warEnded" ? "War Over" : "In War";
+    // Match Tracking's war_panel state colors instead of the guild's default
+    // embed color so refreshing a war panel does not recolor it purple.
+    const panelColor = war.state === "preparation" ? 0xf1c40f : war.state === "warEnded" ? 0xe74c3c : 0x2ecc71;
+    const warTypeLabel = isCwlWar(war)
+      ? "CWL"
+      : !war.type || war.type.toLowerCase() === "random"
+        ? "Regular"
+        : war.type[0]!.toUpperCase() + war.type.slice(1);
     const when = war.state === "preparation" ? `Starting: ${relative(war.startTime)}` : war.state === "warEnded" ? `Ended: ${relative(war.endTime)}` : `Ending: ${relative(war.endTime)}`;
     const count = (side: WarSide) => side.members.reduce((total, member) => total + (member.attacks?.length ?? 0), 0);
     const maximum = war.teamSize * warAttackAllowance(war);
@@ -65,9 +73,9 @@ export async function warPanelComponentHandler(context: CommandContext, segments
       .sort((a, b) => b.attack.order - a.attack.order).slice(0, 5)
       .map(({ member, attack, defense }) => `${defense ? "🛡️" : "⚔️"}\`${attack.destructionPercentage}%\` ${emoji.warStars(attack.stars)} \`${member.name}\``).join("\n");
     return { type: InteractionResponseType.UpdateMessage, data: { embeds: [{
-      color,
+      color: panelColor,
       description: clanLink(own), thumbnail: { url: own.badgeUrls?.large ?? own.badgeUrls?.medium },
-      footer: { text: `${war.type ?? "Regular"} War` },
+      footer: { text: `${warTypeLabel} War` },
       fields: [
         { name: "War Against", value: clanLink(other) },
         { name: "War State", value: `${state} (${war.teamSize} vs ${war.teamSize})\n${when}\n[*View War Timeline*](https://api.clashk.ing/timeline/${encodeURIComponent(own.tag)})` },
