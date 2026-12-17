@@ -71,6 +71,9 @@ const groups = {
   league: "Ranked league",
   location: "Ranking location",
 };
+// A report covers at most 200 clans of 50 members, so with one player per page
+// the last generated page index is 9999. Navigation buttons must stay valid.
+const MAX_PAGE = 200 * 50 - 1;
 export function memberReportOptions(
   action: "compo" | "sorted",
 ): ApplicationCommandOption[] {
@@ -88,7 +91,7 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
   if (
     !Number.isInteger(page) ||
     page < 0 ||
-    page > 1000 ||
+    page > MAX_PAGE ||
     !["compo", "sorted"].includes(action ?? "") ||
     !(action === "compo" ? metric in groups && !(scope === "clan" && metric === "location") : metric in metrics) ||
     !Number.isInteger(hall) ||
@@ -328,7 +331,7 @@ export async function dispatchMemberReport(
     (parts.length !== 7 && parts.length !== 8) ||
     !Number.isInteger(page) ||
     page < 0 ||
-    page > 1000 ||
+    page > MAX_PAGE ||
     (changingType && (!["compo","sorted"].includes(action??"") || ctx.interaction.data?.values?.length !== 1 || !metric || !(metric in (action==="compo"?groups:metrics)))) ||
     !["clan", "family"].includes(scope ?? "") ||
     (scope === "family" && target !== ctx.interaction.guild_id)
