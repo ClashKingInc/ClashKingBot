@@ -62,7 +62,7 @@ export async function dispatchClanControl(ctx: CommandContext, waitUntil?: (prom
     if (!clans.some(clan => clan.tag === value)) throw new CommandInputError("That clan is no longer linked to this server.");
     let id: string;
     if (current.member) {
-      const parts = current.id.slice("ck:members:".length).split("|"); parts[1] = value; if (parts.length > 7) parts[7] = "0"; id = "ck:members:" + parts.join("|");
+      const parts = current.id.slice("ck:members:".length).split("|"); parts[1] = value; if (parts.length > 7) parts[7] = "0"; parts.splice(8); id = "ck:members:" + parts.join("|");
       const { dispatchMemberReport } = await import("./member-reports");
       return { ...(await dispatchMemberReport({ ...ctx, interaction: { ...ctx.interaction, data: { ...ctx.interaction.data, custom_id: id } } })), type: InteractionResponseType.UpdateMessage };
     }
