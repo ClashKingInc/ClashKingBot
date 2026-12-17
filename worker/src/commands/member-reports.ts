@@ -75,14 +75,22 @@ const groups = {
 // the last generated page index is 9999. Navigation buttons must stay valid.
 const MAX_PAGE = 200 * 50 - 1;
 
-// Clan, player and ranking reads are cached for 5 minutes so Next, Previous and
-// sort or clan changes do not refetch the whole report. A new slash command and the
-// Refresh button skip the read but still store the fresh result. This lives in the
-// Worker isolate (like the embed colour and emoji caches), so it is best effort.
+// The assembled report data (members, plus the profiles a sort needs) is cached for
+// 5 minutes as one entry, so Next, Previous and sort or clan changes do not refetch
+// it. A whole report is one entry on purpose: a family of 200 clans needs thousands of
+// reads, which would evict each other from a per-read cache. A new slash command and
+// the Refresh button skip the read but still store the fresh result. This lives in
+// the Worker isolate (like the embed colour and emoji caches), so it is best effort.
 const REPORT_CACHE_TTL_MS = 5 * 60_000;
 const REPORT_CACHE_MAX = 1000;
 const reportCache = new Map<string, { expires: number; value: Promise<unknown> }>();
-function cachedRead<T>(ctx: CommandContext, key: string, useCache: boolean, load: () => Promise<T>): Promise<T> {
+function cachedRead<T>(
+  ctx: CommandContext,
+  key: string,
+  useCache: boolean,
+  load: () => Promise<T>,
+  keep: (value: T) => boolean = () => true,
+): Promise<T> {
   const cacheKey = `${ctx.env.CLASHKING_API_BASE_URL}:${key}`;
   const hit = reportCache.get(cacheKey);
   if (useCache && hit && hit.expires > Date.now()) return hit.value as Promise<T>;
@@ -91,8 +99,9 @@ function cachedRead<T>(ctx: CommandContext, key: string, useCache: boolean, load
   if (reportCache.size >= REPORT_CACHE_MAX) reportCache.delete(reportCache.keys().next().value!);
   const entry = { expires: Date.now() + REPORT_CACHE_TTL_MS, value };
   reportCache.set(cacheKey, entry);
-  // Never keep a failed read: the next click must try again.
-  value.catch(() => { if (reportCache.get(cacheKey) === entry) reportCache.delete(cacheKey); });
+  // Never keep a failed or partial read: the next click must try again.
+  const drop = () => { if (reportCache.get(cacheKey) === entry) reportCache.delete(cacheKey); };
+  value.then((result) => { if (!keep(result)) drop(); }, drop);
   return value;
 }
 // Keep only the fields the report reads, so a large family does not fill the cache.
@@ -139,55 +148,77 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
     scope === "clan"
       ? normalizeTag(stringOption(ctx, "clan") ?? "", ctx.locale)
       : requireGuildId(ctx);
-  const refs =
-    scope === "clan"
-      ? [{ tag: target }]
-      : await cachedRead(ctx, `GET:/v2/server/${target}/clans-basic`, useCache, () =>
-          ctx.services.api.get<Array<{ tag: string }>>(`/v2/server/${target}/clans-basic`),
-        );
-  if (!refs.length) throw new CommandInputError("No family clans are linked to this server.");
-  if (refs.length > 200)
-    throw new CommandInputError("This report supports up to 200 linked clans.");
-  const clans: Clan[] = [];
-  let failedClans = 0,
-    failedPlayers = 0;
-  for (let i = 0; i < refs.length; i += 5) {
-    const results = await Promise.allSettled(
-      refs
-        .slice(i, i + 5)
-        .map((clan) => {
-          const path = `/v2/bot/clash/clans/${encodeURIComponent(clan.tag)}`;
-          return cachedRead(ctx, `GET:${path}`, useCache, () => ctx.services.api.get<Clan>(path));
-        }),
-    );
-    for (const result of results) {
-      if (result.status === "fulfilled") clans.push(result.value);
-      else failedClans++;
-    }
-  }
-  const unique = new Map<string, Member>();
-  for (const clan of clans)
-    for (const member of clan.memberList) unique.set(member.tag, member);
-  let members = [...unique.values()];
-  if (action === "sorted" && metrics[metric]?.full) {
-    const loaded: Member[] = [];
-    for (let i = 0; i < members.length; i += 5) {
+  const fullProfiles = action === "sorted" && !!metrics[metric]?.full;
+  const loadReport = async () => {
+    const refs =
+      scope === "clan"
+        ? [{ tag: target }]
+        : await ctx.services.api.get<Array<{ tag: string }>>(
+            `/v2/server/${target}/clans-basic`,
+          );
+    if (!refs.length) throw new CommandInputError("No family clans are linked to this server.");
+    if (refs.length > 200)
+      throw new CommandInputError("This report supports up to 200 linked clans.");
+    const clans: Clan[] = [];
+    let failedClans = 0,
+      failedPlayers = 0;
+    for (let i = 0; i < refs.length; i += 5) {
       const results = await Promise.allSettled(
-        members
+        refs
           .slice(i, i + 5)
-          .map((member) => {
-            const path = `/v2/bot/clash/players/${encodeURIComponent(member.tag)}`;
-            return cachedRead(ctx, `GET:${path}`, useCache, async () => slimPlayer(await ctx.services.api.get<Member>(path)));
-          }),
+          .map((clan) =>
+            ctx.services.api.get<Clan>(
+              `/v2/bot/clash/clans/${encodeURIComponent(clan.tag)}`,
+            ),
+          ),
       );
       for (const result of results) {
-        if (result.status === "fulfilled") loaded.push(result.value);
-        else failedPlayers++;
+        if (result.status === "fulfilled") clans.push(result.value);
+        else failedClans++;
       }
     }
-    members = loaded;
-  }
-  members = members.filter((member) => !hall || member.townHallLevel === hall);
+    const unique = new Map<string, Member>();
+    for (const clan of clans)
+      for (const member of clan.memberList) unique.set(member.tag, member);
+    let loadedMembers = [...unique.values()];
+    if (fullProfiles) {
+      const loaded: Member[] = [];
+      for (let i = 0; i < loadedMembers.length; i += 5) {
+        const results = await Promise.allSettled(
+          loadedMembers
+            .slice(i, i + 5)
+            .map((member) =>
+              ctx.services.api.get<Member>(
+                `/v2/bot/clash/players/${encodeURIComponent(member.tag)}`,
+              ),
+            ),
+        );
+        for (const result of results) {
+          if (result.status === "fulfilled") loaded.push(result.value);
+          else failedPlayers++;
+        }
+      }
+      loadedMembers = loaded;
+    }
+    // Keep only what the report reads, so a large family stays small in memory.
+    return {
+      clans: clans.slice(0, 1).map((clan) => ({ name: clan.name, badgeUrls: clan.badgeUrls })),
+      members: loadedMembers.map(slimPlayer),
+      failedClans,
+      failedPlayers,
+    };
+  };
+  const { clans, members: reportMembers, failedClans, failedPlayers: failedProfiles } = await cachedRead(
+    ctx,
+    `REPORT:${scope}:${target}:${fullProfiles ? "profiles" : "list"}`,
+    useCache,
+    loadReport,
+    // A report with missing clans or profiles must not be served again for 5 minutes.
+    (report) => report.failedClans === 0 && report.failedPlayers === 0,
+  );
+  const members = reportMembers.filter((member) => !hall || member.townHallLevel === hall);
+  // Players without a value for the chosen statistic are added below, per render.
+  let failedPlayers = failedProfiles;
   const emoji = await emojis(ctx),
     color = await serverEmbedColor(ctx);
   let rows: string[], label: string;
