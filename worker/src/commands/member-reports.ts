@@ -74,7 +74,7 @@ const groups = {
 export function memberReportOptions(
   action: "compo" | "sorted",
 ): ApplicationCommandOption[] {
-  return action==="sorted"?[{name:"limit",description:"Players to show (default 50)",type:OptionType.Integer,min_value:1,max_value:50}]:[];
+  return action==="sorted"?[{name:"limit",description:"Players per page (default 50)",type:OptionType.Integer,min_value:1,max_value:50}]:[];
 }
 export async function memberReport(ctx: CommandContext, scope: Scope) {
   const action = ctx.path[0],
@@ -82,8 +82,13 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
       stringOption(ctx, action === "compo" ? "type" : "sort_by") ?? "townhall",
     hall = 0,
     limit = action==="sorted"?Number(ctx.options.get("limit")?.value??50):50,
+    // Only set by the Previous/Next buttons; it is not a slash command option.
+    page = Number(ctx.options.get("__page")?.value ?? 0),
     order = metrics[metric]?.text ? "asc" : "desc";
   if (
+    !Number.isInteger(page) ||
+    page < 0 ||
+    page > 1000 ||
     !["compo", "sorted"].includes(action ?? "") ||
     !(action === "compo" ? metric in groups && !(scope === "clan" && metric === "location") : metric in metrics) ||
     !Number.isInteger(hall) ||
@@ -239,15 +244,29 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
       return `\`${String(index+1).padStart(2)}\` ${icon} \`${content}\``;
     });
   }
-  let description = "",
-    shown = 0;
-  for (const line of rows.slice(0, limit)) {
-    if (description.length + line.length + 1 > 3600) break;
-    description += (description ? "\n" : "") + line;
-    shown++;
+  // Split the rows into pages of at most `limit` rows and 3600 description characters.
+  const pages: string[][] = [[]];
+  let pageChars = 0;
+  for (const line of rows) {
+    if (pages.at(-1)!.length && (pages.at(-1)!.length >= limit || pageChars + line.length + 1 > 3600)) {
+      pages.push([]);
+      pageChars = 0;
+    }
+    pages.at(-1)!.push(line);
+    pageChars += line.length + 1;
   }
+  const pageIndex = Math.min(page, pages.length - 1),
+    pageRows = pages[pageIndex]!,
+    shown = pageRows.length,
+    firstRow = pages.slice(0, pageIndex).reduce((sum, rowsOnPage) => sum + rowsOnPage.length, 0),
+    description = pageRows.join("\n"),
+    noun = action === "compo" ? "groups" : "players",
+    rangeText = pages.length > 1
+      ? `Page ${pageIndex + 1}/${pages.length} | ${firstRow + 1}-${firstRow + shown}/${rows.length} ${noun} | `
+      : action === "compo" ? "" : `${shown}/${rows.length} ${noun} | `,
+    reportState = `ck:members:${scope}|${target}|${action}|${metric}|${hall}|${limit}|${order}`;
   const title = `${scope === "family" ? "Family" : (clans[0]?.name ?? "Clan")} (${label})`;
-  const footer = `${action === "compo" && shown === rows.length ? "" : `${shown}/${rows.length} ${action === "compo" ? "groups" : "players"} | `}${members.length} members${failedClans ? ` | ${failedClans} clans unavailable` : ""}${failedPlayers ? ` | ${failedPlayers} profiles/stats unavailable` : ""}${metric === "location" ? " | Public ranking location only" : ""}`;
+  const footer = `${rangeText}${members.length} members${failedClans ? ` | ${failedClans} clans unavailable` : ""}${failedPlayers ? ` | ${failedPlayers} profiles/stats unavailable` : ""}${metric === "location" ? " | Public ranking location only" : ""}`;
   const icon = emoji.component("refresh");
   const response = legacyMessage({
     allowed_mentions: { parse: [] },
@@ -264,7 +283,7 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
     components: [
       actionRow({
         type: 3,
-        custom_id: `ck:members:${scope}|${target}|${action}|${metric}|${hall}|${limit}|${order}|type`,
+        custom_id: `${reportState}|0|type`,
         placeholder: action === "compo" ? "Composition type" : "Sort by",
         options: action === "compo"
           ? Object.entries(groups).filter(([value])=>scope==="family"||value!=="location").map(([value,label])=>({label,value,default:value===metric}))
@@ -274,12 +293,20 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
             return {label:rule.label,value,default:value===metric,...(icon?{emoji:icon}:{})};
           }),
       }),
-      actionRow({
-        type: 2,
-        style: 2,
-        emoji: icon ?? { name: "↻" },
-        custom_id: `ck:members:${scope}|${target}|${action}|${metric}|${hall}|${limit}|${order}`,
-      }),
+      actionRow(
+        ...(pages.length > 1
+          ? [{ type: 2 as const, style: 2 as const, label: "Previous", disabled: pageIndex === 0, custom_id: `${reportState}|${pageIndex - 1}` }]
+          : []),
+        {
+          type: 2,
+          style: 2,
+          emoji: icon ?? { name: "↻" },
+          custom_id: `${reportState}|${pageIndex}`,
+        },
+        ...(pages.length > 1
+          ? [{ type: 2 as const, style: 2 as const, label: "Next", disabled: pageIndex === pages.length - 1, custom_id: `${reportState}|${pageIndex + 1}` }]
+          : []),
+      ),
     ],
   });
   return scope === "clan" ? withClanSelector(ctx, response) : response;
@@ -291,11 +318,17 @@ export async function dispatchMemberReport(
   const parts = (ctx.interaction.data?.custom_id ?? "")
     .slice("ck:members:".length)
     .split("|");
-  const changingType = parts.length === 8 && parts.pop() === "type";
-  const [scope, target, action, storedMetric, hall, limit, order] = parts;
+  const changingType = parts.at(-1) === "type";
+  if (changingType) parts.pop();
+  // Messages sent before pagination carry 7 parts and are treated as page 0.
+  const [scope, target, action, storedMetric, hall, limit, order, storedPage] = parts;
+  const page = changingType ? 0 : Number(storedPage ?? 0);
   const metric = changingType ? ctx.interaction.data?.values?.[0] : storedMetric;
   if (
-    parts.length !== 7 ||
+    (parts.length !== 7 && parts.length !== 8) ||
+    !Number.isInteger(page) ||
+    page < 0 ||
+    page > 1000 ||
     (changingType && (!["compo","sorted"].includes(action??"") || ctx.interaction.data?.values?.length !== 1 || !metric || !(metric in (action==="compo"?groups:metrics)))) ||
     !["clan", "family"].includes(scope ?? "") ||
     (scope === "family" && target !== ctx.interaction.guild_id)
@@ -318,6 +351,7 @@ export async function dispatchMemberReport(
     type: OptionType.Integer,
     value: Number(limit),
   });
+  options.set("__page", { name: "__page", type: OptionType.Integer, value: page });
   const run = memberReport(
     { ...ctx, path: [action!], options },
     scope as Scope,
