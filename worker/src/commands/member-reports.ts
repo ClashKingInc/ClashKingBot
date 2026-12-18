@@ -234,22 +234,36 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
       }
       loadedMembers = loaded;
     }
+    // The ranking location report needs each member's country. Fetch it here so it is
+    // part of the cached snapshot instead of a second cache entry competing with it.
+    const locations = new Map<string, string>();
+    if (action === "compo" && metric === "location")
+      for (let i = 0; i < loadedMembers.length; i += 100) {
+        const tags = loadedMembers.slice(i, i + 100).map((member) => member.tag);
+        const ranks = await ctx.services.api.post<{
+          items: Array<{ tag: string; location?: { name: string } }>;
+        }>("/v2/legends/ranks", { tags });
+        for (const item of ranks.items)
+          if (item.location?.name) locations.set(item.tag, item.location.name);
+      }
     // Keep only what the report reads, so a large family stays small in memory.
     return {
       clans: clans.slice(0, 1).map((clan) => ({ name: clan.name, badgeUrls: clan.badgeUrls })),
       members: loadedMembers.map(slimPlayer),
+      locations,
       failedClans,
       failedPlayers,
     };
   };
-  const { clans, members: reportMembers, failedClans, failedPlayers: failedProfiles } = await cachedRead(
+  const { clans, members: reportMembers, locations: countries, failedClans, failedPlayers: failedProfiles } = await cachedRead(
     ctx,
-    `REPORT:${scope}:${target}:${fullProfiles ? "profiles" : "list"}`,
+    `REPORT:${scope}:${target}:${fullProfiles ? "profiles" : "list"}:${action === "compo" && metric === "location" ? "locations" : "plain"}`,
     useCache,
     loadReport,
     // A report with missing clans or profiles must not be served again for 5 minutes.
     (report) => report.failedClans === 0 && report.failedPlayers === 0,
-    (report) => report.members.length + 1,
+    // A location entry is a short string pair, far lighter than a member.
+    (report) => report.members.length + Math.ceil(report.locations.size / 8) + 1,
   );
   const members = reportMembers.filter((member) => !hall || member.townHallLevel === hall);
   // Players without a value for the chosen statistic are added below, per render.
@@ -258,24 +272,6 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
     color = await serverEmbedColor(ctx);
   let rows: string[], label: string;
   if (action === "compo") {
-    const countries = new Map<string, string>();
-    if (metric === "location")
-      for (let i = 0; i < members.length; i += 100) {
-        const tags = members.slice(i, i + 100).map((member) => member.tag);
-        const result = await cachedRead(
-          ctx,
-          `POST:/v2/legends/ranks:${tags.join(",")}`,
-          useCache,
-          () =>
-            ctx.services.api.post<{
-              items: Array<{ tag: string; location?: { name: string } }>;
-            }>("/v2/legends/ranks", { tags }),
-          undefined,
-          (ranks) => ranks.items.length + 1,
-        );
-        for (const item of result.items)
-          if (item.location?.name) countries.set(item.tag, item.location.name);
-      }
     const buckets = new Map<string, number>();
     for (const member of members) {
       let key: string;
