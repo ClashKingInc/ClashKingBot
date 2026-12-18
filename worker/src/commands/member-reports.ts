@@ -71,10 +71,86 @@ const groups = {
   league: "Ranked league",
   location: "Ranking location",
 };
+// A report covers at most 200 clans of 50 members, so with one player per page
+// the last generated page index is 9999. Navigation buttons must stay valid.
+const MAX_PAGE = 200 * 50 - 1;
+
+// The assembled report data (members, plus the profiles a sort needs) is cached for
+// 5 minutes as one entry, so Next, Previous and sort or clan changes do not refetch
+// it. A whole report is one entry on purpose: a family of 200 clans needs thousands of
+// reads, which would evict each other from a per-read cache. A new slash command and
+// the Refresh button skip the read but still store the fresh result. This lives in
+// the Worker isolate (like the embed colour and emoji caches), so it is best effort.
+// Memory is bounded by the number of retained members, not only by entry count, and
+// expired entries are swept on every store so they never linger until re-requested.
+const REPORT_CACHE_TTL_MS = 5 * 60_000;
+const REPORT_CACHE_MAX = 1000;
+// One report holds up to 10,000 members; at roughly 1 KB each this keeps the cache
+// near 12 MB, far below the 128 MB Worker budget.
+const REPORT_CACHE_MAX_WEIGHT = 12_000;
+type CacheEntry = { expires: number; weight: number; value: Promise<unknown> };
+const reportCache = new Map<string, CacheEntry>();
+let reportCacheWeight = 0;
+function dropCacheEntry(key: string, entry?: CacheEntry) {
+  const current = reportCache.get(key);
+  if (!current || (entry && current !== entry)) return;
+  reportCache.delete(key);
+  reportCacheWeight -= current.weight;
+}
+function trimReportCache(keep?: CacheEntry) {
+  const now = Date.now();
+  for (const [key, entry] of reportCache) if (entry.expires <= now) dropCacheEntry(key, entry);
+  // Then evict oldest first until the entry count and retained members fit.
+  for (const [key, entry] of reportCache) {
+    if (reportCache.size <= REPORT_CACHE_MAX && reportCacheWeight <= REPORT_CACHE_MAX_WEIGHT) break;
+    if (entry !== keep) dropCacheEntry(key, entry);
+  }
+}
+function cachedRead<T>(
+  ctx: CommandContext,
+  key: string,
+  useCache: boolean,
+  load: () => Promise<T>,
+  keep: (value: T) => boolean = () => true,
+  // Retained size of a result in members, used to bound the cache.
+  measure: (value: T) => number = () => 1,
+): Promise<T> {
+  const cacheKey = `${ctx.env.CLASHKING_API_BASE_URL}:${key}`;
+  const hit = reportCache.get(cacheKey);
+  if (useCache && hit && hit.expires > Date.now()) return hit.value as Promise<T>;
+  const value = load();
+  dropCacheEntry(cacheKey);
+  const entry: CacheEntry = { expires: Date.now() + REPORT_CACHE_TTL_MS, weight: 0, value };
+  reportCache.set(cacheKey, entry);
+  trimReportCache(entry);
+  value.then(
+    (result) => {
+      // Never keep a partial read, or one too large for the cache: the next click must try again.
+      const weight = measure(result);
+      if (!keep(result) || weight > REPORT_CACHE_MAX_WEIGHT) return dropCacheEntry(cacheKey, entry);
+      if (reportCache.get(cacheKey) !== entry) return;
+      entry.weight = weight;
+      reportCacheWeight += weight;
+      trimReportCache(entry);
+    },
+    // Never keep a failed read.
+    () => dropCacheEntry(cacheKey, entry),
+  );
+  return value;
+}
+// Keep only the fields the report reads, so a large family does not fill the cache.
+const slimPlayer = (player: Member): Member => ({
+  tag: player.tag, name: player.name, townHallLevel: player.townHallLevel, role: player.role,
+  trophies: player.trophies, builderBaseTrophies: player.builderBaseTrophies, versusTrophies: player.versusTrophies,
+  expLevel: player.expLevel, donations: player.donations, donationsReceived: player.donationsReceived,
+  warStars: player.warStars, attackWins: player.attackWins, defenseWins: player.defenseWins,
+  clanCapitalContributions: player.clanCapitalContributions, leagueTier: player.leagueTier, league: player.league,
+  heroes: player.heroes?.map((hero) => ({ level: hero.level })), clan: player.clan,
+});
 export function memberReportOptions(
   action: "compo" | "sorted",
 ): ApplicationCommandOption[] {
-  return action==="sorted"?[{name:"limit",description:"Players to show (default 50)",type:OptionType.Integer,min_value:1,max_value:50}]:[];
+  return action==="sorted"?[{name:"limit",description:"Players per page (default 50)",type:OptionType.Integer,min_value:1,max_value:50}]:[];
 }
 export async function memberReport(ctx: CommandContext, scope: Scope) {
   const action = ctx.path[0],
@@ -82,8 +158,15 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
       stringOption(ctx, action === "compo" ? "type" : "sort_by") ?? "townhall",
     hall = 0,
     limit = action==="sorted"?Number(ctx.options.get("limit")?.value??50):50,
+    // Only set by the Previous/Next buttons; it is not a slash command option.
+    page = Number(ctx.options.get("__page")?.value ?? 0),
+    // Set by the Next/Previous, sort and clan controls; a new command and Refresh read fresh data.
+    useCache = ctx.options.get("__cached")?.value === true,
     order = metrics[metric]?.text ? "asc" : "desc";
   if (
+    !Number.isInteger(page) ||
+    page < 0 ||
+    page > MAX_PAGE ||
     !["compo", "sorted"].includes(action ?? "") ||
     !(action === "compo" ? metric in groups && !(scope === "clan" && metric === "location") : metric in metrics) ||
     !Number.isInteger(hall) ||
@@ -99,72 +182,96 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
     scope === "clan"
       ? normalizeTag(stringOption(ctx, "clan") ?? "", ctx.locale)
       : requireGuildId(ctx);
-  const refs =
-    scope === "clan"
-      ? [{ tag: target }]
-      : await ctx.services.api.get<Array<{ tag: string }>>(
-          `/v2/server/${target}/clans-basic`,
-        );
-  if (!refs.length) throw new CommandInputError("No family clans are linked to this server.");
-  if (refs.length > 200)
-    throw new CommandInputError("This report supports up to 200 linked clans.");
-  const clans: Clan[] = [];
-  let failedClans = 0,
-    failedPlayers = 0;
-  for (let i = 0; i < refs.length; i += 5) {
-    const results = await Promise.allSettled(
-      refs
-        .slice(i, i + 5)
-        .map((clan) =>
-          ctx.services.api.get<Clan>(
-            `/v2/bot/clash/clans/${encodeURIComponent(clan.tag)}`,
-          ),
-        ),
-    );
-    for (const result of results) {
-      if (result.status === "fulfilled") clans.push(result.value);
-      else failedClans++;
-    }
-  }
-  const unique = new Map<string, Member>();
-  for (const clan of clans)
-    for (const member of clan.memberList) unique.set(member.tag, member);
-  let members = [...unique.values()];
-  if (action === "sorted" && metrics[metric]?.full) {
-    const loaded: Member[] = [];
-    for (let i = 0; i < members.length; i += 5) {
+  const fullProfiles = action === "sorted" && !!metrics[metric]?.full;
+  const loadReport = async () => {
+    const refs =
+      scope === "clan"
+        ? [{ tag: target }]
+        : await ctx.services.api.get<Array<{ tag: string }>>(
+            `/v2/server/${target}/clans-basic`,
+          );
+    if (!refs.length) throw new CommandInputError("No family clans are linked to this server.");
+    if (refs.length > 200)
+      throw new CommandInputError("This report supports up to 200 linked clans.");
+    const clans: Clan[] = [];
+    let failedClans = 0,
+      failedPlayers = 0;
+    for (let i = 0; i < refs.length; i += 5) {
       const results = await Promise.allSettled(
-        members
+        refs
           .slice(i, i + 5)
-          .map((member) =>
-            ctx.services.api.get<Member>(
-              `/v2/bot/clash/players/${encodeURIComponent(member.tag)}`,
+          .map((clan) =>
+            ctx.services.api.get<Clan>(
+              `/v2/bot/clash/clans/${encodeURIComponent(clan.tag)}`,
             ),
           ),
       );
       for (const result of results) {
-        if (result.status === "fulfilled") loaded.push(result.value);
-        else failedPlayers++;
+        if (result.status === "fulfilled") clans.push(result.value);
+        else failedClans++;
       }
     }
-    members = loaded;
-  }
-  members = members.filter((member) => !hall || member.townHallLevel === hall);
+    const unique = new Map<string, Member>();
+    for (const clan of clans)
+      for (const member of clan.memberList) unique.set(member.tag, member);
+    let loadedMembers = [...unique.values()];
+    if (fullProfiles) {
+      const loaded: Member[] = [];
+      for (let i = 0; i < loadedMembers.length; i += 5) {
+        const results = await Promise.allSettled(
+          loadedMembers
+            .slice(i, i + 5)
+            .map((member) =>
+              ctx.services.api.get<Member>(
+                `/v2/bot/clash/players/${encodeURIComponent(member.tag)}`,
+              ),
+            ),
+        );
+        for (const result of results) {
+          if (result.status === "fulfilled") loaded.push(result.value);
+          else failedPlayers++;
+        }
+      }
+      loadedMembers = loaded;
+    }
+    // The ranking location report needs each member's country. Fetch it here so it is
+    // part of the cached snapshot instead of a second cache entry competing with it.
+    const locations = new Map<string, string>();
+    if (action === "compo" && metric === "location")
+      for (let i = 0; i < loadedMembers.length; i += 100) {
+        const tags = loadedMembers.slice(i, i + 100).map((member) => member.tag);
+        const ranks = await ctx.services.api.post<{
+          items: Array<{ tag: string; location?: { name: string } }>;
+        }>("/v2/legends/ranks", { tags });
+        for (const item of ranks.items)
+          if (item.location?.name) locations.set(item.tag, item.location.name);
+      }
+    // Keep only what the report reads, so a large family stays small in memory.
+    return {
+      clans: clans.slice(0, 1).map((clan) => ({ name: clan.name, badgeUrls: clan.badgeUrls })),
+      members: loadedMembers.map(slimPlayer),
+      locations,
+      failedClans,
+      failedPlayers,
+    };
+  };
+  const { clans, members: reportMembers, locations: countries, failedClans, failedPlayers: failedProfiles } = await cachedRead(
+    ctx,
+    `REPORT:${scope}:${target}:${fullProfiles ? "profiles" : "list"}:${action === "compo" && metric === "location" ? "locations" : "plain"}`,
+    useCache,
+    loadReport,
+    // A report with missing clans or profiles must not be served again for 5 minutes.
+    (report) => report.failedClans === 0 && report.failedPlayers === 0,
+    // A location entry is a short string pair, far lighter than a member.
+    (report) => report.members.length + Math.ceil(report.locations.size / 8) + 1,
+  );
+  const members = reportMembers.filter((member) => !hall || member.townHallLevel === hall);
+  // Players without a value for the chosen statistic are added below, per render.
+  let failedPlayers = failedProfiles;
   const emoji = await emojis(ctx),
     color = await serverEmbedColor(ctx);
   let rows: string[], label: string;
   if (action === "compo") {
-    const countries = new Map<string, string>();
-    if (metric === "location")
-      for (let i = 0; i < members.length; i += 100) {
-        const result = await ctx.services.api.post<{
-          items: Array<{ tag: string; location?: { name: string } }>;
-        }>("/v2/legends/ranks", {
-          tags: members.slice(i, i + 100).map((member) => member.tag),
-        });
-        for (const item of result.items)
-          if (item.location?.name) countries.set(item.tag, item.location.name);
-      }
     const buckets = new Map<string, number>();
     for (const member of members) {
       let key: string;
@@ -239,15 +346,29 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
       return `\`${String(index+1).padStart(2)}\` ${icon} \`${content}\``;
     });
   }
-  let description = "",
-    shown = 0;
-  for (const line of rows.slice(0, limit)) {
-    if (description.length + line.length + 1 > 3600) break;
-    description += (description ? "\n" : "") + line;
-    shown++;
+  // Split the rows into pages of at most `limit` rows and 3600 description characters.
+  const pages: string[][] = [[]];
+  let pageChars = 0;
+  for (const line of rows) {
+    if (pages.at(-1)!.length && (pages.at(-1)!.length >= limit || pageChars + line.length + 1 > 3600)) {
+      pages.push([]);
+      pageChars = 0;
+    }
+    pages.at(-1)!.push(line);
+    pageChars += line.length + 1;
   }
+  const pageIndex = Math.min(page, pages.length - 1),
+    pageRows = pages[pageIndex]!,
+    shown = pageRows.length,
+    firstRow = pages.slice(0, pageIndex).reduce((sum, rowsOnPage) => sum + rowsOnPage.length, 0),
+    description = pageRows.join("\n"),
+    noun = action === "compo" ? "groups" : "players",
+    rangeText = pages.length > 1
+      ? `Page ${pageIndex + 1}/${pages.length} | ${firstRow + 1}-${firstRow + shown}/${rows.length} ${noun} | `
+      : action === "compo" ? "" : `${shown}/${rows.length} ${noun} | `,
+    reportState = `ck:members:${scope}|${target}|${action}|${metric}|${hall}|${limit}|${order}`;
   const title = `${scope === "family" ? "Family" : (clans[0]?.name ?? "Clan")} (${label})`;
-  const footer = `${action === "compo" && shown === rows.length ? "" : `${shown}/${rows.length} ${action === "compo" ? "groups" : "players"} | `}${members.length} members${failedClans ? ` | ${failedClans} clans unavailable` : ""}${failedPlayers ? ` | ${failedPlayers} profiles/stats unavailable` : ""}${metric === "location" ? " | Public ranking location only" : ""}`;
+  const footer = `${rangeText}${members.length} members${failedClans ? ` | ${failedClans} clans unavailable` : ""}${failedPlayers ? ` | ${failedPlayers} profiles/stats unavailable` : ""}${metric === "location" ? " | Public ranking location only" : ""}`;
   const icon = emoji.component("refresh");
   const response = legacyMessage({
     allowed_mentions: { parse: [] },
@@ -264,7 +385,7 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
     components: [
       actionRow({
         type: 3,
-        custom_id: `ck:members:${scope}|${target}|${action}|${metric}|${hall}|${limit}|${order}|type`,
+        custom_id: `${reportState}|0|type`,
         placeholder: action === "compo" ? "Composition type" : "Sort by",
         options: action === "compo"
           ? Object.entries(groups).filter(([value])=>scope==="family"||value!=="location").map(([value,label])=>({label,value,default:value===metric}))
@@ -274,12 +395,20 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
             return {label:rule.label,value,default:value===metric,...(icon?{emoji:icon}:{})};
           }),
       }),
-      actionRow({
-        type: 2,
-        style: 2,
-        emoji: icon ?? { name: "↻" },
-        custom_id: `ck:members:${scope}|${target}|${action}|${metric}|${hall}|${limit}|${order}`,
-      }),
+      actionRow(
+        ...(pages.length > 1
+          ? [{ type: 2 as const, style: 2 as const, label: "Previous", disabled: pageIndex === 0, custom_id: `${reportState}|${pageIndex - 1}` }]
+          : []),
+        {
+          type: 2,
+          style: 2,
+          emoji: icon ?? { name: "↻" },
+          custom_id: `${reportState}|${pageIndex}|refresh`,
+        },
+        ...(pages.length > 1
+          ? [{ type: 2 as const, style: 2 as const, label: "Next", disabled: pageIndex === pages.length - 1, custom_id: `${reportState}|${pageIndex + 1}` }]
+          : []),
+      ),
     ],
   });
   return scope === "clan" ? withClanSelector(ctx, response) : response;
@@ -291,11 +420,21 @@ export async function dispatchMemberReport(
   const parts = (ctx.interaction.data?.custom_id ?? "")
     .slice("ck:members:".length)
     .split("|");
-  const changingType = parts.length === 8 && parts.pop() === "type";
-  const [scope, target, action, storedMetric, hall, limit, order] = parts;
+  const changingType = parts.at(-1) === "type";
+  if (changingType) parts.pop();
+  // The Refresh button, and refresh buttons on messages sent before paging (7 parts), read fresh data.
+  const refreshing = !changingType && parts.at(-1) === "refresh";
+  if (refreshing) parts.pop();
+  const fresh = refreshing || (!changingType && parts.length === 7);
+  // Messages sent before pagination carry 7 parts and are treated as page 0.
+  const [scope, target, action, storedMetric, hall, limit, order, storedPage] = parts;
+  const page = changingType ? 0 : Number(storedPage ?? 0);
   const metric = changingType ? ctx.interaction.data?.values?.[0] : storedMetric;
   if (
-    parts.length !== 7 ||
+    (parts.length !== 7 && parts.length !== 8) ||
+    !Number.isInteger(page) ||
+    page < 0 ||
+    page > MAX_PAGE ||
     (changingType && (!["compo","sorted"].includes(action??"") || ctx.interaction.data?.values?.length !== 1 || !metric || !(metric in (action==="compo"?groups:metrics)))) ||
     !["clan", "family"].includes(scope ?? "") ||
     (scope === "family" && target !== ctx.interaction.guild_id)
@@ -318,6 +457,8 @@ export async function dispatchMemberReport(
     type: OptionType.Integer,
     value: Number(limit),
   });
+  options.set("__page", { name: "__page", type: OptionType.Integer, value: page });
+  options.set("__cached", { name: "__cached", type: OptionType.Boolean, value: !fresh });
   const run = memberReport(
     { ...ctx, path: [action!], options },
     scope as Scope,
