@@ -81,27 +81,61 @@ const MAX_PAGE = 200 * 50 - 1;
 // reads, which would evict each other from a per-read cache. A new slash command and
 // the Refresh button skip the read but still store the fresh result. This lives in
 // the Worker isolate (like the embed colour and emoji caches), so it is best effort.
+// Memory is bounded by the number of retained members, not only by entry count, and
+// expired entries are swept on every store so they never linger until re-requested.
 const REPORT_CACHE_TTL_MS = 5 * 60_000;
 const REPORT_CACHE_MAX = 1000;
-const reportCache = new Map<string, { expires: number; value: Promise<unknown> }>();
+// One report holds up to 10,000 members; at roughly 1 KB each this keeps the cache
+// near 12 MB, far below the 128 MB Worker budget.
+const REPORT_CACHE_MAX_WEIGHT = 12_000;
+type CacheEntry = { expires: number; weight: number; value: Promise<unknown> };
+const reportCache = new Map<string, CacheEntry>();
+let reportCacheWeight = 0;
+function dropCacheEntry(key: string, entry?: CacheEntry) {
+  const current = reportCache.get(key);
+  if (!current || (entry && current !== entry)) return;
+  reportCache.delete(key);
+  reportCacheWeight -= current.weight;
+}
+function trimReportCache(keep?: CacheEntry) {
+  const now = Date.now();
+  for (const [key, entry] of reportCache) if (entry.expires <= now) dropCacheEntry(key, entry);
+  // Then evict oldest first until the entry count and retained members fit.
+  for (const [key, entry] of reportCache) {
+    if (reportCache.size <= REPORT_CACHE_MAX && reportCacheWeight <= REPORT_CACHE_MAX_WEIGHT) break;
+    if (entry !== keep) dropCacheEntry(key, entry);
+  }
+}
 function cachedRead<T>(
   ctx: CommandContext,
   key: string,
   useCache: boolean,
   load: () => Promise<T>,
   keep: (value: T) => boolean = () => true,
+  // Retained size of a result in members, used to bound the cache.
+  measure: (value: T) => number = () => 1,
 ): Promise<T> {
   const cacheKey = `${ctx.env.CLASHKING_API_BASE_URL}:${key}`;
   const hit = reportCache.get(cacheKey);
   if (useCache && hit && hit.expires > Date.now()) return hit.value as Promise<T>;
   const value = load();
-  reportCache.delete(cacheKey);
-  if (reportCache.size >= REPORT_CACHE_MAX) reportCache.delete(reportCache.keys().next().value!);
-  const entry = { expires: Date.now() + REPORT_CACHE_TTL_MS, value };
+  dropCacheEntry(cacheKey);
+  const entry: CacheEntry = { expires: Date.now() + REPORT_CACHE_TTL_MS, weight: 0, value };
   reportCache.set(cacheKey, entry);
-  // Never keep a failed or partial read: the next click must try again.
-  const drop = () => { if (reportCache.get(cacheKey) === entry) reportCache.delete(cacheKey); };
-  value.then((result) => { if (!keep(result)) drop(); }, drop);
+  trimReportCache(entry);
+  value.then(
+    (result) => {
+      // Never keep a partial read, or one too large for the cache: the next click must try again.
+      const weight = measure(result);
+      if (!keep(result) || weight > REPORT_CACHE_MAX_WEIGHT) return dropCacheEntry(cacheKey, entry);
+      if (reportCache.get(cacheKey) !== entry) return;
+      entry.weight = weight;
+      reportCacheWeight += weight;
+      trimReportCache(entry);
+    },
+    // Never keep a failed read.
+    () => dropCacheEntry(cacheKey, entry),
+  );
   return value;
 }
 // Keep only the fields the report reads, so a large family does not fill the cache.
@@ -215,6 +249,7 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
     loadReport,
     // A report with missing clans or profiles must not be served again for 5 minutes.
     (report) => report.failedClans === 0 && report.failedPlayers === 0,
+    (report) => report.members.length + 1,
   );
   const members = reportMembers.filter((member) => !hall || member.townHallLevel === hall);
   // Players without a value for the chosen statistic are added below, per render.
@@ -227,10 +262,16 @@ export async function memberReport(ctx: CommandContext, scope: Scope) {
     if (metric === "location")
       for (let i = 0; i < members.length; i += 100) {
         const tags = members.slice(i, i + 100).map((member) => member.tag);
-        const result = await cachedRead(ctx, `POST:/v2/legends/ranks:${tags.join(",")}`, useCache, () =>
-          ctx.services.api.post<{
-            items: Array<{ tag: string; location?: { name: string } }>;
-          }>("/v2/legends/ranks", { tags }),
+        const result = await cachedRead(
+          ctx,
+          `POST:/v2/legends/ranks:${tags.join(",")}`,
+          useCache,
+          () =>
+            ctx.services.api.post<{
+              items: Array<{ tag: string; location?: { name: string } }>;
+            }>("/v2/legends/ranks", { tags }),
+          undefined,
+          (ranks) => ranks.items.length + 1,
         );
         for (const item of result.items)
           if (item.location?.name) countries.set(item.tag, item.location.name);
